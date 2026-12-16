@@ -1903,16 +1903,16 @@ class StatusBar(ctk.CTkToplevel):
 
 
     def _show_bar(self):
-        self.geometry(f"{self._screen_w}x{BAR_HEIGHT}+0+{self._screen_h - BAR_HEIGHT}")
         self.deiconify()
         self.lift()
         self._visible = True
         self._pin_topmost(force=True)
+        self._move_bar(self._screen_h - BAR_HEIGHT)
 
     def _hide_bar(self):
-        self.geometry(f"{self._screen_w}x{BAR_HEIGHT}+0+{self._screen_h - 1}")
         self._visible = False
         self._hide_job = None
+        self._move_bar(self._screen_h - 1)
         self._close_active_popup()
         self._pin_topmost()
 
@@ -2004,11 +2004,25 @@ class StatusBar(ctk.CTkToplevel):
                     self.hide_now()
             else:
                 self._bar_away_since = None
+            if not self._visible:
+                top = win32gui.GetWindowRect(self._toplevel_hwnd())[1]
+                if top < self._screen_h - 2:
+                    print("[bar desync] rect_top:", top)
+                    self._move_bar(self._screen_h - 1)
             if self._visible:
                 self._pin_topmost()
         finally:
             self.after(AUTOHIDE_POLL_MS, self._tick_autohide)
 
+    def _move_bar(self, y: int):
+        self.geometry(f"{self._screen_w}x{BAR_HEIGHT}+0+{y}")
+        try:
+            win32gui.SetWindowPos(
+                self._toplevel_hwnd(), win32con.HWND_TOPMOST,
+                0, y, self._screen_w, BAR_HEIGHT, win32con.SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
 
     def _pin_topmost(self,force=True):
         try:
