@@ -1,8 +1,0 @@
-pycaw
-comtypes
-pystray
-Pillow
-psutil
-pywin32
-wmi
-winrt

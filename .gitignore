@@ -1,3 +1,17 @@
+# Personal desktop data
 pins.json
 state.json
 saved_note.txt
+desktop.json
+desktop.ascii
+start-pins.json
+
+# Build outputs and local experiments
+target/
+*.log
+*.exe
+*.pdb
+__pycache__/
+*.pyc
+/minimalistic_rs/
+/plan/

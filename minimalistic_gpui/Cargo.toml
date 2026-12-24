@@ -1,0 +1,73 @@
+[package]
+name = "minimalistic_gpui"
+version = "0.1.0"
+edition = "2021"
+default-run = "minimalistic_gpui"
+
+[[bin]]
+name = "minimalistic_taskbar_restore"
+path = "src/taskbar_restore.rs"
+
+[dependencies]
+bytes = "1.12"
+memmap2 = "0.9"
+windows-core = '0.58'
+image = { version = '0.25', default-features = false, features = ['jpeg','png','gif'] }
+serde_json = '1'
+serde = { version = "1", features = ["derive"] }
+gpui = '=0.3.0'
+gpui_platform = '=0.3.0'
+async-channel = '2'
+raw-window-handle = '0.6'
+chrono = "0.4"
+
+winreg = "0.52"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_Ndis",
+    "Networking_Connectivity",
+    "Devices_Bluetooth",
+    "Devices_Radios",
+    "Devices_Enumeration",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+# Keep local desktop runs responsive without rebuilding GPUI and its dependencies.
+[profile.dev.package.minimalistic_gpui]
+opt-level = 2
