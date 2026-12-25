@@ -5,6 +5,31 @@ mod picker;
 use chrono::{Datelike, Local, Months, NaiveDate};
 use std::time::Duration;
 
+// Start can lose the foreground before the first timer tick. A native
+// Start takeover wins immediately. Allow a brief activation delay for games.
+fn dismiss_start(had_focus: bool, focused: bool, native_visible: bool, age: Duration) -> bool {
+    let settled = age >= Duration::from_millis(240);
+    if focused {
+        // Native Start can still be animating away when our search box opens.
+        native_visible && settled
+    } else {
+        had_focus || native_visible || settled
+    }
+}
+
+#[test]
+fn start_focus_races() {
+    let early = Duration::from_millis(60);
+    let late = Duration::from_millis(300);
+    assert!(dismiss_start(false, false, true, early));
+    assert!(!dismiss_start(false, false, false, early));
+    assert!(dismiss_start(false, false, false, late));
+    assert!(dismiss_start(true, false, false, early));
+    assert!(!dismiss_start(false, true, true, early));
+    assert!(dismiss_start(true, true, true, late));
+    assert!(!dismiss_start(true, true, false, late));
+}
+
 pub const W: f32 = 360.;
 const SURFACE: u32 = 0x202020;
 // WMI is slow. Serialize writes and send only the last level of a wheel burst.
@@ -171,30 +196,47 @@ impl Bar {
                 }
             }));
         }
+        self.place();
+        if self.panel == Panel::Start {
+            self.open_start_panel(cx);
+        }
         if self.panel != Panel::Closed {
             let hwnd = self.host.handle;
             let smoke = std::env::args().any(|s| s == "--smoke-test");
             let calendar = self.panel == Panel::Calendar;
             let start = self.panel == Panel::Start;
+            // Capture activation synchronously. A quick Ctrl+Esc can move focus
+            // to Windows Search before our first timer tick or Start animation.
+            let has_focus = move || {
+                start
+                    && unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
+                            == hwnd
+                    }
+            };
+            let mut had_focus = has_focus();
             self.details.watch = Some(cx.spawn(async move |this, cx| {
                 let mut last = Local::now().timestamp();
                 let mut pressed = false;
-                let mut had_focus = false;
+                let opened = std::time::Instant::now();
+                let mut native_start = taskbar::StartMenu::default();
+
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(60))
                         .await;
                     let (click, escape, outside) = host::dismiss_input(hwnd);
-                    let focused = start
-                        && unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0
-                                as isize
-                                == hwnd
-                        };
+                    let focused = has_focus();
                     let dismiss = !smoke
                         && ((!start && escape)
                             || (click && !pressed && outside)
-                            || (had_focus && !focused));
+                            || (start
+                                && dismiss_start(
+                                    had_focus,
+                                    focused,
+                                    native_start.visible(),
+                                    opened.elapsed(),
+                                )));
                     had_focus = focused;
                     pressed = click;
                     let now = Local::now().timestamp();
@@ -217,10 +259,7 @@ impl Bar {
                 }
             }));
         }
-        self.place();
-        if self.panel == Panel::Start {
-            self.open_start_panel(cx);
-        }
+
         cx.notify();
     }
     fn settings(&self, view: Div, target: &'static str, cx: &mut Context<Self>) -> Div {
