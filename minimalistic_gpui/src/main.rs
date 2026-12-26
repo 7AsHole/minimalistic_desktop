@@ -60,7 +60,95 @@ fn mic_label(status: Option<bool>) -> (&'static str, u32) {
     }
 }
 
+// Animate the GPUI contents and native click region together. Panels stay anchored.
+#[derive(Default)]
+struct RevealSlide {
+    shown: bool,
+    started: Option<std::time::Instant>,
+    from: f32,
+}
+
+impl RevealSlide {
+    fn active(&self) -> bool {
+        self.shown || self.started.is_some()
+    }
+    fn position(&self, now: std::time::Instant) -> f32 {
+        let target = if self.shown { 0. } else { BASE - 1. };
+        let Some(start) = self.started else {
+            return target;
+        };
+        let t = (now.saturating_duration_since(start).as_secs_f32() / 0.16).min(1.);
+        let eased = if self.shown {
+            1. - (1. - t).powi(3)
+        } else {
+            t * t
+        };
+        self.from + (target - self.from) * eased
+    }
+    fn offset(&mut self, shown: bool, animate: bool, now: std::time::Instant) -> f32 {
+        if shown != self.shown {
+            // Reverse from the interpolated position if the pointer comes back.
+            self.from = self.position(now);
+            self.shown = shown;
+            self.started = Some(now);
+        }
+        if !animate
+            || self.started.is_some_and(|t| {
+                now.saturating_duration_since(t) >= std::time::Duration::from_millis(160)
+            })
+        {
+            self.started = None;
+        }
+        if self.active() {
+            self.position(now)
+        } else {
+            0.
+        }
+    }
+}
+
+#[test]
+fn hide_slides_and_can_reverse() {
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut slide = RevealSlide::default();
+    slide.offset(true, false, t);
+    assert_eq!(slide.offset(false, true, t), 0.);
+    let mid = t + Duration::from_millis(80);
+    let y = slide.offset(false, true, mid);
+    assert!(y > 0. && y < BASE && slide.active());
+    assert_eq!(slide.offset(true, true, mid), y);
+    assert!(slide.offset(true, true, mid + Duration::from_millis(40)) < y);
+    slide.offset(false, true, t + Duration::from_millis(300));
+    slide.offset(false, true, t + Duration::from_millis(460));
+    assert!(!slide.active());
+    slide.offset(true, true, t + Duration::from_millis(500));
+    slide.offset(false, false, t + Duration::from_millis(505));
+    assert!(!slide.active());
+}
+#[test]
+fn reveal_stops_and_respects_reduced_motion() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut anim = RevealSlide::default();
+    assert_eq!(anim.offset(false, true, now), 0.);
+    let initial = anim.offset(true, true, now);
+    let mid = anim.offset(true, true, now + Duration::from_millis(80));
+    assert!(mid > 0. && mid < initial);
+    assert_eq!(
+        anim.offset(true, true, now + Duration::from_millis(170)),
+        0.
+    );
+    assert!(anim.started.is_none());
+    anim.offset(false, true, now);
+    assert_eq!(anim.offset(true, false, now), 0.);
+    assert_eq!(anim.offset(true, true, now), 0.);
+}
+
 struct Bar {
+    slide: RevealSlide,
+    volume_feedback: Option<gpui::Task<()>>,
+    spotify_drag: Option<u32>,
     hover: Option<preview::Hover>,
     toast: Option<MicToast>,
     items: Vec<tasks::Item>,
@@ -144,7 +232,199 @@ fn native_spotify_indicator() {
     assert_eq!(glyph, if playing { "\u{e769}" } else { "\u{e768}" });
 }
 
+const MUSIC_SLIDER_X: f32 = 74.;
+const MUSIC_SLIDER_WIDTH: f32 = 254.;
+fn music_percent(x: f32) -> u32 {
+    ((x - MUSIC_SLIDER_X) * 100. / MUSIC_SLIDER_WIDTH)
+        .round()
+        .clamp(0., 100.) as u32
+}
+#[test]
+fn spotify_slider_clamps_and_round_trips() {
+    assert_eq!(music_percent(-20.), 0);
+    assert_eq!(music_percent(dock::LEFT), 100);
+    for v in 0..=100 {
+        assert_eq!(
+            music_percent(MUSIC_SLIDER_X + MUSIC_SLIDER_WIDTH * v as f32 / 100.),
+            v
+        );
+    }
+}
+
 impl Bar {
+    fn show_volume(&mut self, cx: &mut Context<Self>) {
+        if self.state.spotify_volume().is_none() || self.spotify_drag.is_some() {
+            return;
+        }
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1500));
+        self.volume_feedback = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |bar, cx| {
+                bar.volume_feedback = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+    fn drag_spotify(&mut self, x: f32, cx: &mut Context<Self>) {
+        let value = music_percent(x);
+        if self.spotify_drag != Some(value) {
+            self.volume_feedback = None;
+            self.spotify_drag = Some(value);
+            let _ = self.send.send(Command::Set(SPOTIFY.into(), value));
+            cx.notify();
+        }
+    }
+    fn release_spotify(&mut self, cx: &mut Context<Self>) {
+        if self.spotify_drag.take().is_some() {
+            self.show_volume(cx);
+        }
+    }
+    fn spotify_slider(&self, level: u32, cx: &mut Context<Self>) -> Div {
+        let fill = MUSIC_SLIDER_WIDTH * level as f32 / 100.;
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .pl(px(MUSIC_SLIDER_X - 41.))
+            .child(
+                div()
+                    .relative()
+                    .w(px(MUSIC_SLIDER_WIDTH))
+                    .h(px(32.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .bg(rgb(0x414141))
+                            .rounded_full()
+                            .child(div().h_full().w(px(fill)).rounded_full().bg(rgb(WHITE))),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(fill - 5.))
+                            .top(px(11.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(rgb(WHITE)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|bar, e: &MouseDownEvent, _, cx| {
+                            bar.drag_spotify(e.position.x.into(), cx)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(52.))
+                    .text_right()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{level}%")),
+            )
+    }
+    fn spotify_row(&self, cx: &mut Context<Self>) -> Div {
+        let player = &self.state.player;
+        let mut row = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .on_scroll(cx.listener(|bar, e, _, cx| {
+                cx.stop_propagation();
+                if bar.state.spotify_volume().is_none() || bar.spotify_drag.is_some() {
+                    return;
+                }
+                let delta = bar.wheel.steps(SPOTIFY, e) * 2;
+                if delta == 0 {
+                    return;
+                }
+                let _ = bar.send.send(Command::Adjust(SPOTIFY.into(), delta));
+                bar.show_volume(cx);
+            }));
+        if let Some(level) = self.spotify_drag.or_else(|| {
+            self.volume_feedback
+                .as_ref()
+                .and_then(|_| self.state.spotify_volume())
+        }) {
+            return row.child(self.spotify_slider(level, cx));
+        }
+        let (title, artist, playing) =
+            player
+                .track
+                .clone()
+                .unwrap_or(("Spotify".into(), "No playback".into(), false));
+        let cover = div()
+            .size(px(32.))
+            .flex_none()
+            .rounded(px(5.))
+            .overflow_hidden()
+            .bg(rgb(0x252525))
+            .flex()
+            .items_center()
+            .justify_center();
+        let cover = if let Some(image) = &player.art {
+            cover.child(
+                gpui::img(image.clone())
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover),
+            )
+        } else {
+            cover.text_color(rgb(DIM)).child("♫")
+        };
+        row = row
+            .gap(px(10.))
+            .pl(px(12.))
+            .child(div().w(px(1.)).h(px(30.)).flex_none().bg(rgb(0x414141)))
+            .child(cover.when(self.state.spotify_volume().is_some(), |v| {
+                v.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|b, _, _, cx| b.show_volume(cx)),
+                )
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_ellipsis()
+                            .text_size(px(11.))
+                            .text_color(rgb(DIM))
+                            .child(if self.warning.is_empty() {
+                                artist
+                            } else {
+                                self.warning.clone()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(3.))
+                    .font_family("Segoe MDL2 Assets")
+                    .text_size(px(15.))
+                    .child(self.button("\u{e892}", Command::Playback("previous")))
+                    .child(self.play_button(playing))
+                    .child(self.button("\u{e893}", Command::Playback("next"))),
+            );
+        row
+    }
+
     fn play_button(&self, playing: bool) -> Div {
         let (glyph, action) = playback_action(playing);
         self.button(glyph, Command::Playback(action))
@@ -227,10 +507,12 @@ impl Bar {
     }
 
     fn place(&mut self) {
-        self.host.place(
-            SURFACE_HEIGHT,
-            !self.visible && self.panel == Panel::Closed && self.toast.is_none(),
-        );
+        // The last animation frame hides the native surface once all islands have left.
+        let hidden = !self.visible
+            && !self.slide.active()
+            && self.panel == Panel::Closed
+            && self.toast.is_none();
+        self.host.place(SURFACE_HEIGHT, hidden);
     }
 
     fn button(&self, label: impl Into<SharedString>, command: Command) -> Div {
@@ -359,13 +641,27 @@ impl Render for Bar {
         let height = self.host.height;
         let top = height - BASE;
         let layout = dock::layout(width, self.items.len() + 2);
-        let mut shapes = vec![
-            [0., top, dock::LEFT, height, 28.],
-            [width - dock::RIGHT, top, width, height, 28.],
-            [layout.x, top, layout.x + layout.width, height, 28.],
-        ];
-        if !self.visible && self.panel != Panel::Start {
-            shapes.clear();
+        let shown = self.visible || self.panel == Panel::Start;
+        let was_active = self.slide.active();
+        let offset = self
+            .slide
+            .offset(shown, !cx.reduce_motion(), std::time::Instant::now());
+        if self.slide.started.is_some() {
+            window.request_animation_frame();
+        } else if was_active && !shown {
+            self.volume_feedback = None;
+            self.spotify_drag = None;
+            self.place();
+        }
+        let mut shapes = vec![];
+        if self.slide.active() {
+            for (x, right) in [
+                (0., dock::LEFT),
+                (width - dock::RIGHT, width),
+                (layout.x, layout.x + layout.width),
+            ] {
+                shapes.push([x, top + offset, right, height + offset, 28.]);
+            }
         }
         let toast_x = width - TOAST_W - 12.;
         let mixer_y = if self.panel == Panel::Closed {
@@ -404,12 +700,7 @@ impl Render for Bar {
             self.details.editing_wifi() || is_start,
         );
         let s = &self.state;
-        let (title, artist, playing) =
-            s.player
-                .track
-                .clone()
-                .unwrap_or(("Spotify".into(), "No playback".into(), false));
-        let spotify = s.spotify_volume();
+
         let mic = match s.mic {
             Some(true) => "Mic off",
             Some(false) => "Mic on",
@@ -422,6 +713,23 @@ impl Render for Bar {
         };
         let mut root = div()
             .size_full()
+            .on_mouse_move(cx.listener(|bar, e: &MouseMoveEvent, _, cx| {
+                if bar.spotify_drag.is_some() {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        bar.drag_spotify(e.position.x.into(), cx);
+                    } else {
+                        bar.release_spotify(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|b, _, _, cx| b.release_spotify(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|b, _, _, cx| b.release_spotify(cx)),
+            )
             .bg(rgb(0x101010))
             .text_color(rgb(WHITE))
             .font_family("Segoe UI")
@@ -460,28 +768,10 @@ impl Render for Bar {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label)),
             );
         }
-        let mut level = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(92.))
-            .gap(px(1.));
-        if let Some(v) = spotify {
-            level = level
-                .child(self.button("−", Command::Set(SPOTIFY.into(), v.saturating_sub(5))))
-                .child(format!("{v}%"))
-                .child(self.button("+", Command::Set(SPOTIFY.into(), (v + 5).min(100))))
-                .on_scroll(cx.listener(|b, e, _, cx| {
-                    cx.stop_propagation();
-                    b.wheel.volume(SPOTIFY, e, &b.send);
-                }));
-        } else {
-            level = level.text_color(rgb(DIM)).child("No session");
-        }
         root.child(
             div()
                 .absolute()
-                .bottom(px(0.))
+                .bottom(px(-offset))
                 .left(px(0.))
                 .w(px(dock::LEFT))
                 .h(px(48.))
@@ -496,44 +786,13 @@ impl Render for Bar {
                         .id("start-menu")
                         .on_click(cx.listener(|bar, _, _, cx| bar.switch(Panel::Start, cx))),
                 )
-                .child(
-                    div()
-                        .w(px(146.))
-                        .pl(px(6.))
-                        .child(
-                            div()
-                                .text_ellipsis()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_ellipsis()
-                                .text_size(px(11.))
-                                .text_color(rgb(DIM))
-                                .child(if self.warning.is_empty() {
-                                    artist
-                                } else {
-                                    self.warning.clone()
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .font_family("Segoe MDL2 Assets")
-                        .text_size(px(15.))
-                        .child(self.button("\u{e892}", Command::Playback("previous")))
-                        .child(self.play_button(playing))
-                        .child(self.button("\u{e893}", Command::Playback("next"))),
-                )
-                .child(level),
+                .child(self.spotify_row(cx)),
         )
-        .child(self.middle(&layout))
+        .child(self.middle(&layout, offset))
         .child(
             div()
                 .absolute()
-                .bottom(px(0.))
+                .bottom(px(-offset))
                 .right(px(0.))
                 .w(px(dock::RIGHT))
                 .h(px(48.))
@@ -542,7 +801,7 @@ impl Render for Bar {
                 .justify_between()
                 .px(px(6.))
                 .when(
-                    (self.visible || is_start) && taskbar::overflow_button().is_some(),
+                    self.slide.active() && taskbar::overflow_button().is_some(),
                     |row| {
                         row.child(tray_button().id("hidden-tray-icons").on_click(cx.listener(
                             move |bar, _, _, cx| {
@@ -733,6 +992,9 @@ fn main() {
                 })
                 .detach();
                 let mut bar = Bar {
+                    slide: RevealSlide::default(),
+                    volume_feedback: None,
+                    spotify_drag: None,
                     hover: None,
                     toast: None,
                     host: host::Host::new(window),
@@ -767,11 +1029,11 @@ fn slider_range() {
 }
 
 impl Bar {
-    fn middle(&self, layout: &dock::Layout) -> impl IntoElement {
+    fn middle(&self, layout: &dock::Layout, offset: f32) -> impl IntoElement {
         let mut strip = div()
             .id("dock")
             .absolute()
-            .bottom(px(0.))
+            .bottom(px(-offset))
             .left(px(layout.x))
             .w(px(layout.width))
             .h(px(BASE));
