@@ -7,7 +7,7 @@ use windows::{
     Win32::{
         Foundation::*,
         UI::{
-            Input::KeyboardAndMouse::SetFocus,
+            Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -20,6 +20,27 @@ pub enum Input {
     Next,
     Submit,
 }
+fn search_navigation(key: u16, empty: bool, editing: bool) -> bool {
+    match key {
+        8 => empty,
+        37 | 39 => !editing,
+        27 | 33 | 34 | 38 | 40 => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn search_arrows_with_text() {
+    for key in 37..=40 {
+        assert!(search_navigation(key, false, false));
+    }
+    for key in [37, 39] {
+        assert!(!search_navigation(key, false, true));
+    }
+    assert!(!search_navigation(8, false, false));
+    assert!(search_navigation(8, true, false));
+}
+
 // Forward edit notifications only. Password characters stay in the native field.
 unsafe extern "system" fn edit(
     h: HWND,
@@ -32,9 +53,9 @@ unsafe extern "system" fn edit(
     let tx = &*(data as *const async_channel::Sender<Input>);
     if msg == WM_KEYDOWN && is_search != 0 {
         let key = w.0 as u16;
-        if matches!(key, 27 | 33 | 34 | 38 | 40)
-            || (matches!(key, 8 | 37 | 39) && GetWindowTextLengthW(h) == 0)
-        {
+        let editing = matches!(key, 37 | 39)
+            && (GetKeyState(VK_CONTROL.0 as i32) < 0 || GetKeyState(VK_SHIFT.0 as i32) < 0);
+        if search_navigation(key, key == 8 && GetWindowTextLengthW(h) == 0, editing) {
             if (key != 8 && key != 27) || l.0 & (1 << 30) == 0 {
                 let _ = tx.try_send(Input::Navigate(key));
             }

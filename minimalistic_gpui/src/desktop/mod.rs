@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{App, FocusHandle, KeyDownEvent, RenderImage};
+use gpui::{App, FocusHandle, KeyDownEvent};
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -73,7 +73,23 @@ enum ImportState {
     SaveWhenReady,
     Cancelled,
 }
+// GPUI always visits the window root. Cache the other widgets independently
+// of the animation while preserving the original z-order.
+const HERO_LAYER: usize = 1;
+struct WidgetLayer {
+    owner: gpui::WeakEntity<Desktop>,
+    widgets: std::ops::Range<usize>,
+}
+impl Render for WidgetLayer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |d, cx| d.widgets(self.widgets.clone(), window, cx))
+            .unwrap_or_else(|_| div())
+    }
+}
+
 struct Desktop {
+    layers: [gpui::Entity<WidgetLayer>; 3],
     size: Point,
     focus: FocusHandle,
     preview: bool,
@@ -106,7 +122,7 @@ struct Desktop {
     custom: hero::Frames,
     pending: Option<hero::Frames>,
     frame: usize,
-    image: Option<Arc<RenderImage>>,
+    image: Option<hero::Sprite>,
     dirty: bool,
     import_state: ImportState,
 }
@@ -154,7 +170,23 @@ pub fn open(
                 .and_then(|v| serde_json::from_slice(&v).ok())
                 .unwrap_or_default();
             Desktop::watch(id, updates, preview, cx);
+            let owner = cx.weak_entity();
+            let layers = [0..HERO, HERO..HERO + 1, HERO + 1..NAMES.len()].map(|widgets| {
+                cx.new(|_| WidgetLayer {
+                    owner: owner.clone(),
+                    widgets,
+                })
+            });
+            // Ordinary desktop changes (layout, input, media) invalidate all layers.
+            // An animation tick only notifies the middle layer.
+            cx.observe_self(|d: &mut Desktop, cx| {
+                for layer in &d.layers {
+                    App::notify(cx, layer.entity_id());
+                }
+            })
+            .detach();
             Desktop {
+                layers,
                 size: xy(bounds.origin),
                 focus,
                 preview,
@@ -304,7 +336,7 @@ impl Desktop {
                     };
                     d.frame = d.frame.wrapping_add(1);
                     d.dirty = true;
-                    cx.notify();
+                    App::notify(cx, d.layers[HERO_LAYER].entity_id());
                     1000 / fps as u64
                 }) else {
                     break;
@@ -327,7 +359,7 @@ impl Desktop {
         }
         &self.ocean
     }
-    fn render_hero(&mut self, window: &mut Window) -> Div {
+    fn render_hero(&mut self, r: Rect, window: &mut Window) -> Div {
         if self.dirty && !self.frames().is_empty() {
             let l = &self.layout;
             let len = self.frames().len();
@@ -340,18 +372,34 @@ impl Desktop {
             if l.reverse {
                 i = len - 1 - i;
             }
-            let next = hero::raster(self.frames(), i, l.mono, l.contrast, l.dense, l.detail);
-            if let Some(old) = self.image.replace(next) {
-                let _ = window.drop_image(old);
+            let target = [r.w, r.h].map(|v| (v * window.scale_factor()).round() as usize);
+            let next = hero::raster(
+                self.frames(),
+                i,
+                l.mono,
+                l.contrast,
+                l.dense,
+                l.detail,
+                target,
+            );
+            if let Some(next) = next {
+                if let Some(old) = self.image.replace(next) {
+                    let _ = window.drop_image(old.image);
+                }
             }
             self.dirty = false;
         }
         let mut v = div().size_full();
         if let Some(pic) = &self.image {
+            let [x, y, w, h] = pic.bounds;
             v = v.child(
-                gpui::img(pic.clone())
+                gpui::img(pic.image.clone())
                     .object_fit(gpui::ObjectFit::Fill)
-                    .size_full(),
+                    .absolute()
+                    .left(relative(x))
+                    .top(relative(y))
+                    .w(relative(w))
+                    .h(relative(h)),
             );
         }
         v
@@ -422,6 +470,14 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         self.size = (size.width.into(), size.height.into());
+        // Keep the fallback while editing so Cancel and source previews stay instant.
+        if self.edit.is_none()
+            && self.layout.imported
+            && !self.custom.is_empty()
+            && !self.ocean.is_empty()
+        {
+            self.ocean = hero::Frames::default();
+        }
         // Generate the built-in animation only when it will actually be displayed.
         if self.layout.widgets[HERO].visible && !self.ocean_loading && self.frames().is_empty() {
             self.ocean_loading = true;
@@ -468,7 +524,70 @@ impl Render for Desktop {
             .on_mouse_move(cx.listener(Self::track_drag))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::drop_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::drop_drag));
-        for i in 0..NAMES.len() {
+        for layer in &self.layers {
+            root = root.child(
+                layer.clone().cached(
+                    gpui::StyleRefinement::default()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .size_full(),
+                ),
+            );
+        }
+        if let Some(e) = &self.edit {
+            if e.guides.0 {
+                root = root.child(
+                    at(self.size.0 / 2., 0.)
+                        .w(px(1.))
+                        .h_full()
+                        .bg(rgb(0x477089)),
+                );
+            }
+            if e.guides.1 {
+                root = root.child(
+                    at(0., self.size.1 / 2.)
+                        .w_full()
+                        .h(px(1.))
+                        .bg(rgb(0x477089)),
+                );
+            }
+            root = root.child(self.menu(cx));
+        } else if !self.status.is_empty() || self.saved_until.is_some() {
+            let message = if self.status.is_empty() {
+                if self.preview {
+                    "Preview only"
+                } else {
+                    "Layout saved"
+                }
+            } else {
+                &self.status
+            };
+            root = root.child(
+                at((self.size.0 - 170.) / 2., 24.)
+                    .w(px(170.))
+                    .h(px(36.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(10.))
+                    .bg(rgb(0x1b1c20))
+                    .child(message.to_owned()),
+            );
+        }
+        root
+    }
+}
+
+impl Desktop {
+    fn widgets(
+        &mut self,
+        indices: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut root = div().size_full();
+        for i in indices {
             let widget = self.layout.widgets[i];
             if !widget.visible {
                 continue;
@@ -493,7 +612,7 @@ impl Render for Desktop {
             let body = match i {
                 APPS => self.shortcuts(cx),
                 CLOCK => self.clock(r),
-                HERO => self.render_hero(window),
+                HERO => self.render_hero(r, window),
                 MUSIC => self.music(r, cx),
                 NOTE => self.notes(&mut r, window, cx),
                 _ => unreachable!(),
@@ -549,46 +668,6 @@ impl Render for Desktop {
                 );
             }
             root = root.child(box_view);
-        }
-        if let Some(e) = &self.edit {
-            if e.guides.0 {
-                root = root.child(
-                    at(self.size.0 / 2., 0.)
-                        .w(px(1.))
-                        .h_full()
-                        .bg(rgb(0x477089)),
-                );
-            }
-            if e.guides.1 {
-                root = root.child(
-                    at(0., self.size.1 / 2.)
-                        .w_full()
-                        .h(px(1.))
-                        .bg(rgb(0x477089)),
-                );
-            }
-            root = root.child(self.menu(cx));
-        } else if !self.status.is_empty() || self.saved_until.is_some() {
-            let message = if self.status.is_empty() {
-                if self.preview {
-                    "Preview only"
-                } else {
-                    "Layout saved"
-                }
-            } else {
-                &self.status
-            };
-            root = root.child(
-                at((self.size.0 - 170.) / 2., 24.)
-                    .w(px(170.))
-                    .h(px(36.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(10.))
-                    .bg(rgb(0x1b1c20))
-                    .child(message.to_owned()),
-            );
         }
         root
     }

@@ -147,6 +147,7 @@ fn reveal_stops_and_respects_reduced_motion() {
 
 struct Bar {
     slide: RevealSlide,
+    task_visibility: Sender<bool>,
     volume_feedback: Option<gpui::Task<()>>,
     spotify_drag: Option<u32>,
     hover: Option<preview::Hover>,
@@ -642,6 +643,9 @@ impl Render for Bar {
         let top = height - BASE;
         let layout = dock::layout(width, self.items.len() + 2);
         let shown = self.visible || self.panel == Panel::Start;
+        if shown != self.slide.shown {
+            let _ = self.task_visibility.send(shown);
+        }
         let was_active = self.slide.active();
         let offset = self
             .slide
@@ -911,7 +915,8 @@ fn main() {
         };
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let (send, events) = service::start(window.scale_factor());
+                let (task_visibility, visibility) = std::sync::mpsc::channel();
+                let (send, events) = service::start(window.scale_factor(), visibility);
                 if overlay {
                     let desktop_send = send.clone();
                     cx.defer(move |cx| desktop::open(cx, bounds, desktop_send, updates, preview));
@@ -993,6 +998,7 @@ fn main() {
                 .detach();
                 let mut bar = Bar {
                     slide: RevealSlide::default(),
+                    task_visibility,
                     volume_feedback: None,
                     spotify_drag: None,
                     hover: None,

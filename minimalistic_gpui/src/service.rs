@@ -201,7 +201,47 @@ fn keys(events: async_channel::Sender<Event>, commands: mpsc::Sender<Command>) {
     });
 }
 
-pub fn start(scale: f32) -> (mpsc::Sender<Command>, async_channel::Receiver<Event>) {
+// The first scan warms icons. After that, sleep indefinitely while hidden
+// and refresh immediately on reveal, including Start opened by the Win key.
+fn next_scan(visibility: &mpsc::Receiver<bool>, shown: &mut bool) -> bool {
+    loop {
+        let next = if *shown {
+            match visibility.recv_timeout(Duration::from_millis(1200)) {
+                Ok(value) => value,
+                Err(mpsc::RecvTimeoutError::Timeout) => return true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        } else {
+            let Ok(value) = visibility.recv() else {
+                return false;
+            };
+            value
+        };
+        *shown = visibility.try_iter().last().unwrap_or(next);
+        if *shown {
+            return true;
+        }
+    }
+}
+
+#[test]
+fn scan_tracks_visibility_and_disconnect() {
+    let (tx, rx) = mpsc::channel();
+    let mut shown = false;
+    tx.send(true).unwrap();
+    assert!(next_scan(&rx, &mut shown));
+    tx.send(false).unwrap();
+    tx.send(true).unwrap();
+    tx.send(false).unwrap();
+    drop(tx);
+    assert!(!next_scan(&rx, &mut shown));
+    assert!(!shown);
+}
+
+pub fn start(
+    scale: f32,
+    visibility: mpsc::Receiver<bool>,
+) -> (mpsc::Sender<Command>, async_channel::Receiver<Event>) {
     let (tx, rx) = mpsc::channel();
     let (events, stream) = async_channel::bounded(32);
     let smoke_test = std::env::args().any(|arg| arg == "--smoke-test");
@@ -240,6 +280,7 @@ pub fn start(scale: f32) -> (mpsc::Sender<Command>, async_channel::Receiver<Even
     winsys::spawn_com(move || {
         let mut cache = crate::tasks::Icons::new();
         let mut previous = None;
+        let mut shown = false;
         loop {
             let rows = crate::tasks::scan();
             if previous.as_ref() != Some(&rows) {
@@ -259,7 +300,9 @@ pub fn start(scale: f32) -> (mpsc::Sender<Command>, async_channel::Receiver<Even
                     break;
                 }
             }
-            thread::sleep(Duration::from_millis(1200));
+            if !next_scan(&visibility, &mut shown) {
+                break;
+            }
         }
     });
     let player = player_worker(events.clone());

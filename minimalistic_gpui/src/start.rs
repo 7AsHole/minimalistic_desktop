@@ -70,6 +70,29 @@ impl Start {
             indices
         };
     }
+    fn columns(&self) -> usize {
+        if self.home() {
+            6
+        } else {
+            2
+        }
+    }
+    fn navigate(&mut self, key: u16, page_size: usize) {
+        let cols = self.columns();
+        let i = self.cursor;
+        let next = match key {
+            33 => i.saturating_sub(page_size),
+            34 => (i + page_size).min(self.results.len().saturating_sub(1)),
+            37 if i % cols > 0 => i - 1,
+            39 if i % cols + 1 < cols => i + 1,
+            38 if i >= cols => i - cols,
+            40 => i + cols,
+            _ => return,
+        };
+        if next < self.results.len() {
+            self.cursor = next;
+        }
+    }
     fn count(&self, height: f32) -> usize {
         if self.home() {
             PAGE
@@ -226,7 +249,6 @@ impl Bar {
         let h = self.panel_height();
         let s = &mut self.details.start;
         let n = s.count(h);
-        let columns = if s.home() { 6 } else { 2 };
         match key {
             Input::Navigate(27 | 8) if s.power => {
                 s.power = false;
@@ -270,21 +292,7 @@ impl Bar {
                     return self.start_launch(path, cx);
                 }
             }
-            Input::Navigate(k) if !s.power => {
-                let delta = match k {
-                    33 => -(n as isize),
-                    34 => n as isize,
-                    37 => -1,
-                    39 => 1,
-                    38 => -columns,
-                    40 => columns,
-                    _ => 0,
-                };
-                s.cursor = s
-                    .cursor
-                    .saturating_add_signed(delta)
-                    .min(s.results.len().saturating_sub(1));
-            }
+            Input::Navigate(k) if !s.power => s.navigate(k, n),
             _ => {}
         }
         s.refresh(h, cx);
@@ -514,7 +522,7 @@ impl Bar {
         } else {
             46.
         };
-        let cols = if home { 6 } else { 2 };
+        let cols = s.columns();
         let mut grid = div()
             .relative()
             .pl(px(26.))
@@ -690,6 +698,30 @@ impl Bar {
         panel
     }
 }
+#[test]
+fn arrows_follow_result_grid() {
+    let mut s = Start {
+        query: "pre".into(),
+        results: (0..5).collect(),
+        ..Default::default()
+    };
+    for (key, expected) in [
+        (39, 1),
+        (39, 1),
+        (38, 1),
+        (40, 3),
+        (40, 3),
+        (37, 2),
+        (37, 2),
+        (40, 4),
+        (39, 4),
+        (38, 2),
+    ] {
+        s.navigate(key, 4);
+        assert_eq!(s.cursor, expected);
+    }
+}
+
 #[test]
 fn pages_and_search() {
     let mut s = Start::default();

@@ -5,6 +5,7 @@ use std::{
 };
 use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
 
+mod idle;
 const DELAY: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
@@ -176,6 +177,9 @@ pub fn watch(
     thread::spawn(move || {
         let start = Instant::now();
         let mut reveal = Reveal::default();
+        let mut idle = if smoke { None } else { idle::IdleWake::new() };
+        let mut previous = None;
+        let mut stationary_since = start;
         let mut menu = crate::taskbar::StartMenu::default();
         let mut start_open = false;
         let mut top = 0;
@@ -186,6 +190,10 @@ pub fn watch(
         while !events.is_closed() {
             let now = Instant::now();
             let cursor = winsys::cursor_pos();
+            if previous != Some(cursor) {
+                previous = Some(cursor);
+                stationary_since = now;
+            }
             if now >= next {
                 crate::taskbar::refresh();
                 size = winsys::screen_size();
@@ -255,6 +263,24 @@ pub fn watch(
                 last_cursor = pointer;
                 if let Some(pos) = pointer {
                     let _ = events.send_blocking(Event::Pointer(pos));
+                }
+            }
+            if let Some(wake) = &mut idle {
+                if !reveal.visible
+                    && !zone(cursor, size, top, false).0
+                    && now.duration_since(stationary_since) >= Duration::from_millis(750)
+                {
+                    match wake.wait(cursor, next.saturating_duration_since(Instant::now())) {
+                        idle::Wake::Timeout => continue,
+                        idle::Wake::Input => {
+                            // Handle movement immediately, then stay on the fast path during a burst.
+                            stationary_since = Instant::now();
+                            continue;
+                        }
+                        idle::Wake::Unavailable => idle = None,
+                    }
+                } else {
+                    wake.disarm();
                 }
             }
             thread::sleep(Duration::from_millis(50));

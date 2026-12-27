@@ -15,16 +15,21 @@ pub fn detail_step(current: u32, steps: i32) -> u32 {
         .clamp(MIN_DETAIL, MAX_DETAIL)
 }
 const LEN: usize = W * H * 3;
-pub const MAX: usize = 180;
+const VIDEO_FPS: usize = 15;
+const MAX_VIDEO_SECONDS: usize = 30;
+pub const MAX: usize = VIDEO_FPS * MAX_VIDEO_SECONDS;
+// Older builds saved up to a minute. Play the first MAX frames without rewriting the file.
+const LEGACY_CACHE_FRAMES: usize = 900;
 const MAGIC: &[u8; 8] = b"MDASCII2";
 const HEADER: usize = 16;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Frames {
     cols: usize,
     rows: usize,
     pub aspect: f32,
     grids: Vec<Bytes>,
+    source: Option<FrameFile>,
 }
 impl Default for Frames {
     fn default() -> Self {
@@ -33,16 +38,33 @@ impl Default for Frames {
             rows: H,
             aspect: 384. / 312.,
             grids: Vec::new(),
+            source: None,
         }
     }
 }
-impl std::ops::Deref for Frames {
-    type Target = [Bytes];
-    fn deref(&self) -> &Self::Target {
-        &self.grids
+#[cfg(test)]
+impl PartialEq for Frames {
+    fn eq(&self, other: &Self) -> bool {
+        self.cols == other.cols
+            && self.rows == other.rows
+            && self.aspect == other.aspect
+            && self.len() == other.len()
+            && (0..self.len()).all(|i| self.grid(i).unwrap() == other.grid(i).unwrap())
     }
 }
 impl Frames {
+    pub fn len(&self) -> usize {
+        self.source.as_ref().map_or(self.grids.len(), |s| s.count)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn grid(&self, i: usize) -> std::io::Result<Bytes> {
+        match &self.source {
+            Some(source) => source.grid(i),
+            None => Ok(self.grids[i].clone()),
+        }
+    }
     pub fn display_grid(&self, detail: u32) -> (usize, usize) {
         let detail = detail.clamp(MIN_DETAIL, MAX_DETAIL) as f32 / 100.;
         let cols = (78. * self.aspect).min(96.) * detail;
@@ -62,6 +84,7 @@ impl Frames {
             rows,
             aspect,
             grids: vec![],
+            source: None,
         }
     }
     fn push(&mut self, img: DynamicImage) {
@@ -79,8 +102,8 @@ impl Frames {
         out.write_all(&(self.cols as u16).to_le_bytes())?;
         out.write_all(&(self.rows as u16).to_le_bytes())?;
         out.write_all(&self.aspect.to_le_bytes())?;
-        for grid in &self.grids {
-            out.write_all(grid)?;
+        for i in 0..self.len() {
+            out.write_all(&self.grid(i)?)?;
         }
         Ok(())
     }
@@ -98,6 +121,10 @@ impl Frames {
         Self::from_bytes(Bytes::copy_from_slice(bytes))
     }
     fn from_bytes(source: Bytes) -> Option<Self> {
+        let len = source.len();
+        Self::parse(source, None, len)
+    }
+    fn parse(source: Bytes, file: Option<std::fs::File>, total: usize) -> Option<Self> {
         let bytes = source.as_ref();
         let (mut frames, data) = if bytes.starts_with(MAGIC) || bytes.starts_with(b"MDASCII1") {
             let (cols, rows, body) = if let Some(old) = bytes.strip_prefix(b"MDASCII1") {
@@ -123,6 +150,7 @@ impl Frames {
                     rows,
                     aspect,
                     grids: vec![],
+                    source: None,
                 },
                 &body[4..],
             )
@@ -137,11 +165,26 @@ impl Frames {
             )
         };
         let len = frames.cols * frames.rows * 3;
-        if data.is_empty() || data.len() > MAX * len || data.len() % len != 0 {
+        let header = bytes.len() - data.len();
+        let size = total.checked_sub(header)?;
+        if size == 0 || size > LEGACY_CACHE_FRAMES * len || size % len != 0 {
             return None;
+        }
+        if let Some(file) = file {
+            let backing = FrameFile {
+                file: Arc::new(file),
+                header,
+                count: (size / len).min(MAX),
+                stride: len,
+                window: Default::default(),
+            };
+            backing.grid(0).ok()?;
+            frames.source = Some(backing);
+            return Some(frames);
         }
         frames.grids = data
             .chunks_exact(len)
+            .take(MAX)
             .map(|b| source.slice_ref(b))
             .collect();
         Some(frames)
@@ -171,6 +214,28 @@ const ATLAS: [[u8; 6]; 10] = [
     [7, 5, 7, 4, 7, 0],
 ];
 
+pub struct Sprite {
+    pub image: Arc<RenderImage>,
+    // Fractions of the uncropped widget, so resize and drag keep their anchors.
+    pub bounds: [f32; 4],
+}
+
+// Snap the cut to an exact output pixel and leave one transparent cell for
+// bilinear filtering. With an incompatible scale, keep the entire axis.
+fn trim(cells: usize, pixels: usize, first: usize, end: usize) -> std::ops::Range<usize> {
+    if pixels == 0 {
+        return 0..cells;
+    }
+    let (mut a, mut b) = (cells, pixels);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let step = cells / a;
+    let start = first.saturating_sub(1) / step * step;
+    let stop = (end + 1).div_ceil(step) * step;
+    start..stop.min(cells)
+}
+
 pub fn raster(
     frames: &Frames,
     index: usize,
@@ -178,22 +243,59 @@ pub fn raster(
     contrast: f32,
     dense: bool,
     detail: u32,
-) -> Arc<RenderImage> {
-    let grid = &frames[index];
+    target: [usize; 2],
+) -> Option<Sprite> {
+    let grid = frames.grid(index).ok()?;
     let (cols, rows) = frames.display_grid(detail);
-    let mut img = RgbaImage::new((cols * 4) as u32, (rows * 6) as u32);
+    let lift: [u8; 256] = std::array::from_fn(|v| (v as f32 * contrast * 1.35).min(255.) as u8);
     // Sample at cell centers. Cached grids from older builds can be smaller.
     let mut offsets = [0usize; W];
     for (x, offset) in offsets[..cols].iter_mut().enumerate() {
         *offset = ((2 * x + 1) * frames.cols / (2 * cols)) * 3;
     }
-    for row in 0..rows {
-        let src_row = (2 * row + 1) * frames.rows / (2 * rows);
-        let start = src_row * frames.cols * 3;
-        for (col, offset) in offsets[..cols].iter().enumerate() {
+    let start_of = |row: usize| ((2 * row + 1) * frames.rows / (2 * rows)) * frames.cols * 3;
+    let light = |c: &[u8]| (c[0] as f32 * 0.25 + c[1] as f32 * 0.55 + c[2] as f32 * 0.2) * contrast;
+    // Only scan the margins. Once both extremes are occupied there is
+    // nothing to trim horizontally, even on a fully opaque source.
+    let visible = |x: usize, y: usize| {
+        let at = start_of(y) + offsets[x];
+        light(&grid[at..at + 3]) >= 23.
+    };
+    let mut left = cols;
+    let mut right = 0;
+    let mut top = rows;
+    let mut bottom = 0;
+    if target != [0, 0] {
+        for y in 0..rows {
+            if let Some(x) = (0..cols).find(|&x| visible(x, y)) {
+                left = left.min(x);
+                top = top.min(y);
+                bottom = y + 1;
+                if let Some(x) = (right..cols).rev().find(|&x| visible(x, y)) {
+                    right = x + 1;
+                }
+            }
+        }
+    }
+    let (xs, ys) = if bottom == 0 {
+        if target == [0, 0] {
+            (0..cols, 0..rows)
+        } else {
+            (0..1, 0..1)
+        }
+    } else {
+        (
+            trim(cols, target[0], left, right),
+            trim(rows, target[1], top, bottom),
+        )
+    };
+    let mut img = RgbaImage::new((xs.len() * 4) as u32, (ys.len() * 6) as u32);
+    for (row, y) in ys.clone().enumerate() {
+        let start = start_of(y);
+        for (col, offset) in offsets[xs.clone()].iter().enumerate() {
             let at = start + offset;
             let c = &grid[at..at + 3];
-            let l = (c[0] as f32 * 0.25 + c[1] as f32 * 0.55 + c[2] as f32 * 0.2) * contrast;
+            let l = light(c);
             let index = ((l / 23.) as usize).min(9);
             if index == 0 {
                 continue;
@@ -203,15 +305,20 @@ pub fn raster(
             } else {
                 [0, 1, 1, 2, 3, 4, 5, 5, 7, 7][index]
             };
-            let lift = |v: u8| (v as f32 * contrast * 1.35).min(255.) as u8;
+
             let pixel = if mono {
-                let v = lift(l.min(255.) as u8);
+                let v = lift[l.min(255.) as usize];
                 [v, v, v, 255]
             } else {
-                [lift(c[2]), lift(c[1]), lift(c[0]), 255]
+                [
+                    lift[c[2] as usize],
+                    lift[c[1] as usize],
+                    lift[c[0] as usize],
+                    255,
+                ]
             };
             // Copy BGRA pixels directly into a single row of the glyph.
-            let stride = cols * 16;
+            let stride = xs.len() * 16;
             let origin = row * 6 * stride + col * 16;
             for (y, &bits) in ATLAS[glyph].iter().enumerate() {
                 if bits == 0 {
@@ -231,7 +338,15 @@ pub fn raster(
             }
         }
     }
-    Arc::new(RenderImage::new(vec![image::Frame::new(img)]))
+    Some(Sprite {
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(img)])),
+        bounds: [
+            xs.start as f32 / cols as f32,
+            ys.start as f32 / rows as f32,
+            xs.len() as f32 / cols as f32,
+            ys.len() as f32 / rows as f32,
+        ],
+    })
 }
 
 fn glow(v: f32) -> f32 {
@@ -301,44 +416,72 @@ pub fn generate() -> Frames {
     }
 }
 pub fn load(path: &Path) -> Option<Frames> {
-    if std::fs::metadata(path).ok()?.len() > (HEADER + MAX * LEN) as u64 {
+    if std::fs::metadata(path).ok()?.len() > (HEADER + LEGACY_CACHE_FRAMES * LEN) as u64 {
         return None;
     }
     Frames::from_bytes(std::fs::read(path).ok()?.into())
 }
-// The cache is replaced by rename. Keep the read handle open with write
-// sharing disabled so its contents cannot change underneath a mapped frame.
+// Map a small, aligned group of frames instead of keeping every frame
+// resident after a loop. The same window works in either playback direction.
+const WINDOW_FRAMES: usize = 12;
+
+#[derive(Debug)]
+struct FrameFile {
+    file: Arc<std::fs::File>,
+    header: usize,
+    stride: usize,
+    count: usize,
+    window: std::cell::RefCell<Option<(usize, Bytes)>>,
+}
 struct Cache {
     map: memmap2::Mmap,
-    _file: std::fs::File,
+    _file: Arc<std::fs::File>,
 }
 impl AsRef<[u8]> for Cache {
     fn as_ref(&self) -> &[u8] {
         &self.map
     }
 }
+impl FrameFile {
+    fn grid(&self, index: usize) -> std::io::Result<Bytes> {
+        let first = index / WINDOW_FRAMES * WINDOW_FRAMES;
+        let mut window = self.window.borrow_mut();
+        if window.as_ref().map(|w| w.0) != Some(first) {
+            let start = self.header + first * self.stride;
+            let size = (self.count - first).min(WINDOW_FRAMES) * self.stride;
+            // SAFETY: cache handles deny writes, and temporary files are private
+            // and sealed after conversion. Views retain the original file even
+            // if a new animation replaces the cache by rename.
+            let map = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(start as u64)
+                    .len(size)
+                    .map(self.file.as_ref())?
+            };
+            let bytes = Bytes::from_owner(Cache {
+                map,
+                _file: self.file.clone(),
+            });
+            *window = Some((first, bytes));
+        }
+        let offset = (index - first) * self.stride;
+        Ok(window
+            .as_ref()
+            .unwrap()
+            .1
+            .slice(offset..offset + self.stride))
+    }
+}
 pub fn load_cache(path: &Path) -> Option<Frames> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-    let mapped = || -> Option<Bytes> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-            .open(path)
-            .ok()?;
-        let len = file.metadata().ok()?.len();
-        if len == 0 || len > (HEADER + MAX * LEN) as u64 {
-            return None;
-        }
-        // SAFETY: deny concurrent writers for the mapping lifetime. A replacement
-        // file has a distinct handle and the old mapping retains the original.
-        let map = unsafe { memmap2::Mmap::map(&file).ok()? };
-        Some(Bytes::from_owner(Cache { map, _file: file }))
-    };
-    match mapped() {
-        Some(data) => Frames::from_bytes(data),
-        None => load(path),
-    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .open(path)
+        .ok()
+        .and_then(mapped_import)
+        .or_else(|| load(path))
 }
 
 fn video_geometry(log: &str) -> Option<(usize, usize, f32)> {
@@ -360,6 +503,61 @@ fn video_geometry(log: &str) -> Option<(usize, usize, f32)> {
         .filter(|r| r.is_finite() && *r > 0.)
         .unwrap_or(w as f32 * 4. / (h as f32 * 6.));
     Some((w, h, ratio))
+}
+
+fn import_file() -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("md-hero-{}-{id}.tmp", std::process::id()));
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(path)
+}
+
+// Spool RGB grids to a private, automatically deleted file while importing.
+// Reserve the cache header until FFmpeg reports the scaled dimensions.
+fn spool_video(mut input: impl std::io::Read) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    let mut file = import_file()?;
+    file.write_all(&[0; HEADER])?;
+    let mut buf = vec![0; 64 * 1024];
+    let mut carry = 0;
+    let mut remaining = MAX * W * H * 4;
+    loop {
+        let n = input.read(&mut buf[carry..])?;
+        if n == 0 && carry == 0 {
+            return Ok(file);
+        }
+        if n == 0 || n > remaining {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        remaining -= n;
+        let end = carry + n;
+        let aligned = end / 4 * 4;
+        file.write_all(&composite(&buf[..aligned]))?;
+        buf.copy_within(aligned..end, 0);
+        carry = end - aligned;
+    }
+}
+
+fn mapped_import(mut file: std::fs::File) -> Option<Frames> {
+    use std::io::{Read, Seek};
+    let len = file.metadata().ok()?.len();
+    if len == 0 || len > (HEADER + LEGACY_CACHE_FRAMES * LEN) as u64 {
+        return None;
+    }
+    file.rewind().ok()?;
+    let mut header = [0; HEADER];
+    file.read_exact(&mut header[..HEADER.min(len as usize)])
+        .ok()?;
+    Frames::parse(Bytes::copy_from_slice(&header), Some(file), len as usize)
 }
 
 fn video(path: &Path, webm: bool) -> Result<Frames, String> {
@@ -393,33 +591,52 @@ fn video(path: &Path, webm: bool) -> Result<Frames, String> {
             cmd.args(["-c:v", decoder]);
         }
         // Use the display aspect after FFmpeg applies rotation and pixel aspect.
-        let out=cmd.arg("-i").arg(path)
+        use std::io::{BufRead, BufReader, Seek};
+        use std::process::Stdio;
+        let mut child=cmd.arg("-i").arg(path)
             .args(["-map","0:v:0","-an","-sn","-dn","-map_metadata","-1","-vf",
-                "fps=15,scale='max(1,round(min(288,234*dar)))':'max(1,round(min(156,192/dar)))',format=rgba",
+                &format!("fps={VIDEO_FPS},scale='max(1,round(min(288,234*dar)))':'max(1,round(min(156,192/dar)))',format=rgba"),
                 "-frames:v",&MAX.to_string(),"-pix_fmt","rgba","-f","rawvideo","pipe:1"])
-            .output().map_err(|_|"Cannot start FFmpeg · check installation".to_owned())?;
-        if !out.status.success() || out.stdout.is_empty() {
+            .stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|_|"Cannot start FFmpeg · check installation".to_owned())?;
+        // Drain diagnostics concurrently so neither pipe can block the other.
+        let stderr = child.stderr.take().unwrap();
+        let geometry = std::thread::spawn(move || {
+            let mut result = None;
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                if let Some(size) = video_geometry(&String::from_utf8_lossy(&line)) {
+                    result = Some(size);
+                }
+            }
+            result
+        });
+        let output = spool_video(child.stdout.take().unwrap());
+        if output.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let size = geometry.join().ok().flatten();
+        let storage_error = |_| "Cannot store video · check free space".to_owned();
+        let mut file = output.map_err(storage_error)?;
+        if !status.is_ok_and(|s| s.success()) {
             continue;
         }
-        let log = String::from_utf8_lossy(&out.stderr);
-        let Some((cols, rows, aspect)) = video_geometry(&log) else {
+        let Some((cols, rows, aspect)) = size else {
             continue;
         };
-        let stride = cols * rows * 4;
-        if out.stdout.len() % stride != 0 || out.stdout.len() > stride * MAX {
-            continue;
-        }
-        let grids = out
-            .stdout
-            .chunks_exact(stride)
-            .map(|b| Bytes::from(composite(b)))
-            .collect();
-        return Ok(Frames {
+        file.rewind().map_err(storage_error)?;
+        Frames {
             cols,
             rows,
             aspect,
-            grids,
-        });
+            grids: vec![],
+            source: None,
+        }
+        .write(&mut file)
+        .map_err(storage_error)?;
+        if let Some(frames) = mapped_import(file) {
+            return Ok(frames);
+        }
     }
     Err("Video failed · previous hero kept".into())
 }
@@ -450,10 +667,17 @@ pub fn import(path: &Path) -> Result<Frames, String> {
             return Err("GIF frame too large".into());
         }
         frames = Frames::for_image(w, h);
+        use std::io::Write;
+        let storage_error = |_| "Cannot store GIF · check free space".to_owned();
+        let mut file = import_file().map_err(storage_error)?;
+        frames.write(&mut file).map_err(storage_error)?;
         for f in decoder.into_frames().take(MAX) {
             let f = f.map_err(|_| bad())?;
             frames.push(DynamicImage::ImageRgba8(f.into_buffer()));
+            file.write_all(&frames.grids.pop().unwrap())
+                .map_err(storage_error)?;
         }
+        return mapped_import(file).ok_or_else(bad);
     } else {
         let mut reader = image::ImageReader::open(path)
             .map_err(|_| bad())?
@@ -486,7 +710,7 @@ fn replace_video_and_reload() {
     for key in ["HERO_TEST_FIRST", "HERO_TEST_SECOND"] {
         let frames = import(Path::new(&std::env::var_os(key).unwrap())).unwrap();
         assert!(frames.len() > 1 && frames.len() <= MAX);
-        assert!(frames.windows(2).any(|pair| pair[0] != pair[1]));
+        assert!((1..frames.len()).any(|i| frames.grid(i - 1).unwrap() != frames.grid(i).unwrap()));
         let mut settings = Layout::read(&layout);
         settings.activate_import();
         frames.save(&cache).unwrap();
@@ -509,7 +733,9 @@ fn replace_video_and_reload() {
                 let (cols, rows) = loaded.display_grid(detail);
                 let start = std::time::Instant::now();
                 for i in 0..loaded.len() {
-                    let image = raster(&loaded, i, false, 1., true, detail);
+                    let image = raster(&loaded, i, false, 1., true, detail, [0, 0])
+                        .unwrap()
+                        .image;
                     assert_eq!(image.as_bytes(0).unwrap().len(), cols * 4 * rows * 6 * 4);
                 }
                 println!(
@@ -526,6 +752,65 @@ fn replace_video_and_reload() {
     std::fs::remove_file(cache).unwrap();
     std::fs::remove_file(layout).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn trimmed_sprite_matches_full_grid() {
+    let mut frames = Frames::for_image(16, 9);
+    let mut grid = vec![0u8; frames.cols * frames.rows * 3];
+    for (x, y) in [(65, 44), (210, 51), (133, 70)] {
+        let at = (y * frames.cols + x) * 3;
+        grid[at..at + 3].copy_from_slice(&[110, 246, 181]);
+    }
+    frames.grids.push(grid.into());
+    let full = raster(&frames, 0, false, 1., true, 300, [0, 0]).unwrap();
+    let original = full.image.as_bytes(0).unwrap();
+    for target in [[960, 540], [1152, 648], [701, 409]] {
+        let cropped = raster(&frames, 0, false, 1., true, 300, target).unwrap();
+        let [x, y, w, h] = cropped.bounds;
+        for (v, dim) in [
+            (x, target[0]),
+            (y, target[1]),
+            (w, target[0]),
+            (h, target[1]),
+        ] {
+            let pixel = v * dim as f32;
+            assert!((pixel - pixel.round()).abs() < 0.001);
+        }
+        let width = (w * 1152.).round() as usize;
+        let mut expanded = vec![0; original.len()];
+        let start = ((y * 648.).round() as usize * 1152 + (x * 1152.).round() as usize) * 4;
+        let data = cropped.image.as_bytes(0).unwrap();
+        if target[0] == 960 {
+            assert!(data.len() < original.len() / 2);
+        }
+        for (r, line) in data.chunks_exact(width * 4).enumerate() {
+            let at = start + r * 1152 * 4;
+            expanded[at..at + line.len()].copy_from_slice(line);
+        }
+        assert!(expanded.as_slice() == original);
+    }
+}
+
+#[test]
+fn windowed_playback_wraps_and_reverses() {
+    let path = std::env::temp_dir().join(format!("gpui-window-{}.ascii", std::process::id()));
+    let mut original = Frames::for_image(16, 9);
+    for i in 0..(2 * WINDOW_FRAMES + 1) {
+        original
+            .grids
+            .push(vec![i as u8; original.cols * original.rows * 3].into());
+    }
+    original.save(&path).unwrap();
+    let mapped = load_cache(&path).unwrap();
+    assert_eq!(original, mapped);
+    for i in (0..original.len()).rev().chain(0..original.len()) {
+        assert_eq!(mapped.grid(i).unwrap(), original.grid(i).unwrap());
+        let file = mapped.source.as_ref().unwrap();
+        assert!(file.window.borrow().as_ref().unwrap().1.len() <= WINDOW_FRAMES * file.stride);
+    }
+    drop(mapped);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -552,9 +837,30 @@ fn imported_grids_round_trip() {
     std::fs::remove_file(p).unwrap();
 }
 #[test]
+fn thirty_second_limit_and_legacy_cache() {
+    let mut data = Frames {
+        cols: 1,
+        rows: 1,
+        aspect: 1.,
+        grids: vec![],
+        source: None,
+    }
+    .encode();
+    data.resize(HEADER + 30 * VIDEO_FPS * 3, 7);
+    assert_eq!(Frames::decode(&data).unwrap().len(), MAX);
+    data.resize(HEADER + 900 * 3, 8);
+    let old = Frames::decode(&data).unwrap();
+    assert_eq!(old.len(), 450);
+    assert_eq!(old.grid(449).unwrap().as_ref(), &[7; 3]);
+    data.extend([7; 3]);
+    assert!(Frames::decode(&data).is_none());
+}
+
+#[test]
 fn detail_limits_and_legacy_sampling() {
     assert_eq!(detail_step(75, -1), 75);
     assert_eq!(detail_step(200, 1), 225);
+    assert_eq!(detail_step(400, 0), 300);
     assert_eq!(detail_step(300, 1), 300);
     let mut legacy = b"MDASCII1".to_vec();
     legacy.extend([192, 72]);
@@ -566,7 +872,7 @@ fn detail_limits_and_legacy_sampling() {
     let old = Frames::decode(&vec![123; 96 * 52 * 3]).unwrap();
     assert_eq!(old.len(), 1);
     for detail in [75, 100, 125, 150, 175, 200, 225, 250, 275, 300] {
-        let _ = raster(&old, 0, false, 1., true, detail);
+        let _ = raster(&old, 0, false, 1., true, detail, [0, 0]);
     }
 }
 #[test]
@@ -604,7 +910,7 @@ fn preserves_source_geometry() {
             }
         }
         a.push(DynamicImage::new_rgb8(40, 40));
-        assert_eq!(a[0].len(), a.cols * a.rows * 3);
+        assert_eq!(a.grid(0).unwrap().len(), a.cols * a.rows * 3);
         assert_eq!(Frames::decode(&a.encode()).unwrap(), a);
         assert!((a.cols as f32 * 4. / (a.rows as f32 * 6.) - a.aspect).abs() < 0.06);
     }
