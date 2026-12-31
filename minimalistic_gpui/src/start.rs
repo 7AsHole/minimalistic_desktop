@@ -4,7 +4,10 @@ use apps::AppItem;
 use desktop::layout::{file, save};
 use form::{Form, Input};
 mod data;
+mod menu;
+mod shell;
 use data::Power;
+use menu::AppMenu;
 const PAGE: usize = 18;
 struct Recent {
     name: String,
@@ -12,7 +15,7 @@ struct Recent {
     age: String,
 }
 enum Update {
-    Apps(Vec<AppItem>, Vec<String>),
+    Apps(Vec<AppItem>, Vec<String>, Vec<String>),
     Recent(Vec<Recent>),
     Icons(tasks::Icons),
 }
@@ -33,7 +36,10 @@ pub struct Start {
     ready: bool,
     power: bool,
     confirm: Option<Power>,
-    error: bool,
+    error: Option<&'static str>,
+    menu: Option<AppMenu>,
+    hidden: Vec<String>,
+    restoring: bool,
 }
 impl Start {
     pub fn release(&mut self, cx: &mut Context<Bar>) {
@@ -42,13 +48,18 @@ impl Start {
         }
     }
     fn home(&self) -> bool {
-        !self.all && self.query.is_empty()
+        !self.all && !self.restoring && self.query.is_empty()
+    }
+    fn hidden(&self, path: &str) -> bool {
+        self.hidden.iter().any(|p| p.eq_ignore_ascii_case(path))
     }
     fn filter(&mut self) {
+        self.menu = None;
         self.cursor = 0;
         self.results = if self.home() {
             self.pins
                 .iter()
+                .filter(|p| !self.hidden(p))
                 .filter_map(|p| {
                     self.apps
                         .iter()
@@ -60,7 +71,10 @@ impl Start {
                 .apps
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.name.to_lowercase().contains(&self.query))
+                .filter(|(_, a)| {
+                    self.hidden(&a.path) == self.restoring
+                        && a.name.to_lowercase().contains(&self.query)
+                })
                 .map(|(i, _)| i)
                 .collect();
             if !self.query.is_empty() {
@@ -139,8 +153,9 @@ impl Start {
             &file("start-pins.json"),
             &serde_json::to_vec_pretty(&pins).unwrap(),
         )
-        .is_err();
-        if !self.error {
+        .err()
+        .map(|_| "Could not save pins");
+        if self.error.is_none() {
             self.pins = pins;
         }
         if self.home() {
@@ -189,7 +204,14 @@ impl Bar {
         s.requests = Some(requests);
         winsys::spawn_com(move || {
             let (apps, pins) = data::catalog();
-            if send.send_blocking(Update::Apps(apps, pins)).is_err() {
+            let hidden = std::fs::read(file("start-hidden.json"))
+                .ok()
+                .and_then(|buf| serde_json::from_slice::<Vec<String>>(&buf).ok())
+                .unwrap_or_default();
+            if send
+                .send_blocking(Update::Apps(apps, pins, hidden))
+                .is_err()
+            {
                 return;
             }
             if send.send_blocking(Update::Recent(data::recent())).is_err() {
@@ -218,7 +240,8 @@ impl Bar {
                         let h = b.panel_height();
                         let s = &mut b.details.start;
                         match update {
-                            Update::Apps(apps, pins) => {
+                            Update::Apps(apps, pins, hidden) => {
+                                s.hidden = hidden;
                                 s.apps = apps;
                                 s.pins = pins;
                                 s.ready = true;
@@ -246,6 +269,10 @@ impl Bar {
         winsys::spawn_com(move || winsys::launch(&path));
     }
     fn start_input(&mut self, key: Input, cx: &mut Context<Self>) {
+        if self.details.start.menu.is_some() && !matches!(key, Input::Changed) {
+            self.menu_key(key, cx);
+            return;
+        }
         let h = self.panel_height();
         let s = &mut self.details.start;
         let n = s.count(h);
@@ -261,13 +288,15 @@ impl Bar {
                 s.query.clear();
                 s.filter();
             }
-            Input::Navigate(27 | 8) if s.all => {
+            Input::Navigate(27 | 8) if s.all || s.restoring => {
+                s.restoring = false;
                 s.all = false;
                 s.filter();
             }
             Input::Navigate(27) => return self.switch(Panel::Closed, cx),
             Input::Next => {
                 s.all = s.home();
+                s.restoring = false;
                 s.query.clear();
                 if let Some(f) = &s.field {
                     f.clear_query();
@@ -284,12 +313,12 @@ impl Bar {
                     return;
                 }
                 s.query = query;
+                s.restoring = false;
                 s.filter();
             }
             Input::Submit if !s.power => {
                 if let Some(&i) = s.results.get(s.cursor) {
-                    let path = s.apps[i].path.clone();
-                    return self.start_launch(path, cx);
+                    return self.activate_start_item(i, cx);
                 }
             }
             Input::Navigate(k) if !s.power => s.navigate(k, n),
@@ -461,7 +490,9 @@ impl Bar {
             return panel.child(menu);
         }
         let home = s.home();
-        let title = if home {
+        let title = if s.restoring {
+            "Hidden apps"
+        } else if home {
             "Pinned"
         } else if s.query.is_empty() {
             "All apps"
@@ -474,18 +505,7 @@ impl Bar {
                 .justify_between()
                 .h(px(54.))
                 .child(heading(title))
-                .child(
-                    div()
-                        .text_color(rgb(DIM))
-                        .text_size(px(11.))
-                        .child(if s.error {
-                            "Could not save pins"
-                        } else if home {
-                            "Right-click to unpin"
-                        } else {
-                            "Right-click to pin or unpin"
-                        }),
-                )
+                .child(self.app_hint(cx))
                 .child(
                     button()
                         .h(px(28.))
@@ -565,20 +585,13 @@ impl Bar {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |b, _, _, cx| {
-                            let path = b.details.start.apps[i].path.clone();
-                            b.start_launch(path, cx);
+                            b.activate_start_item(i, cx);
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |b, _, _, cx| {
-                            let h = b.panel_height();
-                            let s = &mut b.details.start;
-                            if let Some(f) = &s.field {
-                                f.focus_field(false);
-                            }
-                            s.toggle_pin(i);
-                            s.refresh(h, cx);
+                        cx.listener(move |b, e: &MouseDownEvent, _, cx| {
+                            b.open_app_menu(i, e, cx);
                         }),
                     );
                 if selected {
@@ -694,6 +707,9 @@ impl Bar {
                 recent = recent.child(line);
             }
             panel = panel.child(recent);
+        }
+        if let Some(menu) = &s.menu {
+            panel = panel.child(self.app_menu_view(menu, cx));
         }
         panel
     }

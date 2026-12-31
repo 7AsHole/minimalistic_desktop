@@ -6,7 +6,9 @@ A Windows desktop overlay and three-island dock built with Rust and GPUI. The de
 
 Tap either **Win** key, click the Windows logo on the left island, or press **Alt+S** to toggle the custom Start panel. Win+R and other Windows key combinations pass through. Ctrl+Esc remains available for Windows Start. Type to search pinned shortcuts, Start Menu programs and packaged apps. Use **All apps** or Tab to switch views. Use the wheel, page dots, Page Up or Page Down to change pages, arrows to move and Enter to open. Escape clears search, goes back, then closes the panel. Click outside to dismiss.
 
-Right-click an app to pin or unpin it. Start begins with your desktop pins and saves changes independently in `start-pins.json` alongside `desktop.json`. Recommended shows up to six recently opened local files. The account and gear buttons open Windows settings. Power actions require confirmation.
+Right-click an app in Pinned, All apps or search results to open its file location, pin or unpin it, run it as administrator, or delete it from Start. Windows Settings and packaged apps without a file have limited actions. **Delete from Start** hides the entry without deleting a file or uninstalling anything. Open **Hidden apps** and click an entry to restore it, including its previous pin. This list is saved in `start-hidden.json` beside the layout.
+
+Start scans the current user and shared Windows Programs folders when opened. It recognizes `.lnk`, `.url`, `.exe` and `.appref-ms` files. After adding a program, reopen Start to refresh search. Start begins with your desktop pins and saves changes independently in `start-pins.json` alongside `desktop.json`. Recommended shows up to six recently opened local files. The account and gear buttons open Windows settings. Power actions require confirmation.
 
 ## Run
 

@@ -59,17 +59,43 @@ const SYSTEM_TOOLS: &[(&str, &str)] = &[
     ("Sound Settings", "ms-settings:sound"),
 ];
 
+// shell:Programs can point outside the default AppData hierarchy.
+fn programs(common: bool) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{SHGetKnownFolderPath, FOLDERID_CommonPrograms, FOLDERID_Programs, KF_FLAG_DEFAULT},
+    };
+    let (id, fallback) = if common {
+        (FOLDERID_CommonPrograms, "PROGRAMDATA")
+    } else {
+        (FOLDERID_Programs, "APPDATA")
+    };
+    unsafe {
+        if let Ok(raw) = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None) {
+            let path = PathBuf::from(std::ffi::OsString::from_wide(raw.as_wide()));
+            CoTaskMemFree(Some(raw.0.cast()));
+            return Some(path);
+        }
+    }
+    Some(PathBuf::from(std::env::var_os(fallback)?).join(r"Microsoft\Windows\Start Menu\Programs"))
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-            let ext = ext.to_lowercase();
-            if ext == "lnk" || ext == "url" {
-                out.push(p);
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            // Avoid cycles when a Programs subfolder is a junction.
+            use std::os::windows::fs::MetadataExt;
+            if e.metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0) {
+                walk(&p, out);
             }
+        } else if kind.is_file() && p.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+            ["lnk", "url", "exe", "appref-ms"].iter().any(|s| ext.eq_ignore_ascii_case(s))
+        }) {
+            out.push(p);
         }
     }
 }
@@ -83,10 +109,7 @@ pub fn get_all_apps() -> Vec<AppItem> {
         items.push(AppItem { name: name.to_string(), target: target.to_string(), path: target.to_string() });
     }
 
-    let suffix = r"Microsoft\Windows\Start Menu\Programs";
-    for var in ["APPDATA", "PROGRAMDATA"] {
-        let Some(base) = std::env::var_os(var) else { continue };
-        let dir = PathBuf::from(base).join(suffix);
+    for dir in [programs(false), programs(true)].into_iter().flatten() {
         let mut files = vec![];
         walk(&dir, &mut files);
         for f in files {
@@ -101,6 +124,27 @@ pub fn get_all_apps() -> Vec<AppItem> {
 
     items.sort_by_key(|i| i.name.to_lowercase());
     items
+}
+
+#[test]
+fn programs_files_include_direct_apps() {
+    let root = std::env::temp_dir().join(format!("md-programs-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let sub = root.join("Tools");
+    std::fs::create_dir(&sub).unwrap();
+    let names = ["Drop1-Windows.exe", "Editor.LNK", "Home.url", "Game.appref-ms", "Readme.txt"];
+    for name in names {
+        std::fs::write(sub.join(name), []).unwrap();
+    }
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert_eq!(files.len(), 4);
+    assert!(names[..4].iter().all(|name| files.contains(&sub.join(name))));
+    for name in names {
+        std::fs::remove_file(sub.join(name)).unwrap();
+    }
+    std::fs::remove_dir(sub).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 // --------------------------------------------------------------- running?

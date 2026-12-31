@@ -33,7 +33,10 @@ pub fn file(name: &str) -> PathBuf {
     {
         return root.join(name);
     }
-    if matches!(name, "desktop.json" | "desktop.ascii" | "start-pins.json") {
+    if matches!(
+        name,
+        "desktop.json" | "desktop.ascii" | "start-pins.json" | "start-hidden.json"
+    ) {
         if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
             return PathBuf::from(dir).join("MinimalisticDesktop").join(name);
         }

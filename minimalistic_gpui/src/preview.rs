@@ -7,6 +7,10 @@ use windows::Win32::{
 
 const W: f32 = 248.;
 const H: f32 = 170.;
+const HEADER: f32 = 32.;
+const INSET: f32 = 10.;
+const CLOSE_W: f32 = 30.;
+const CLOSE_H: f32 = 24.;
 
 // The auto-hide worker and GPUI share the same physical hit area. Include
 // the gap above the dock without intercepting clicks on the desktop there.
@@ -263,12 +267,16 @@ impl Bar {
                         .hover(|s| s.bg(rgb(0x333333)))
                         .text_size(px(20.))
                         .child(label)
-                        .on_click(cx.listener(move |bar, _, _, cx| {
-                            if let Some(h) = &mut bar.hover {
-                                h.page = next;
-                                cx.notify();
-                            }
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |bar, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(h) = &mut bar.hover {
+                                    h.page = next;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
                 );
             }
             group = group.child(nav);
@@ -290,9 +298,35 @@ impl Bar {
             } else {
                 title
             };
-            group = group.child(window_card(source, title, available, dx, dy, cx));
+            group = group.child(window_card(source, title, available, dx, dy));
         }
-        Some(group.into_any_element())
+        // DWM draws the thumbnail, but the dock owns input. Resolve the
+        // press against the same geometry used to place the native cards.
+        // Avoid nested click handlers and waiting for a second hover frame.
+        Some(
+            group
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |bar, e: &MouseDownEvent, _, cx| {
+                        let px: f32 = e.position.x.into();
+                        let py: f32 = e.position.y.into();
+                        let Some((index, close)) = grid.hit(px - x, py - y) else {
+                            return;
+                        };
+                        let Some(source) = bar
+                            .hover
+                            .as_ref()
+                            .and_then(|h| h.visible.get(index))
+                            .copied()
+                        else {
+                            return;
+                        };
+                        cx.stop_propagation();
+                        bar.preview_action(source, close, cx);
+                    }),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -322,6 +356,21 @@ impl Grid {
             height: rows as f32 * (H + GAP) - GAP + if pages > 1 { 32. + GAP } else { 0. },
             range,
         }
+    }
+    // Return a page-local index. Empty cells, navigation and gutters
+    // must never pick a neighboring window.
+    fn hit(&self, x: f32, y: f32) -> Option<(usize, bool)> {
+        for i in 0..self.range.len() {
+            let (left, top) = self.offset(i);
+            let (dx, dy) = (x - left, y - top);
+            if (0.0..W).contains(&dx) && (0.0..H).contains(&dy) {
+                let close_top = (HEADER - CLOSE_H) / 2.;
+                let close = (W - INSET - CLOSE_W..W - INSET).contains(&dx)
+                    && (close_top..close_top + CLOSE_H).contains(&dy);
+                return Some((i, close));
+            }
+        }
+        None
     }
     fn offset(&self, index: usize) -> (f32, f32) {
         let row = index / self.columns;
@@ -354,18 +403,10 @@ fn close_mark() -> impl IntoElement {
     .size_full()
 }
 
-fn window_card(
-    source: isize,
-    title: String,
-    available: bool,
-    x: f32,
-    y: f32,
-    cx: &mut Context<Bar>,
-) -> gpui::AnyElement {
+fn window_card(source: isize, title: String, available: bool, x: f32, y: f32) -> gpui::AnyElement {
     div()
         .id(("window-preview", source as usize))
         .cursor_pointer()
-        .on_click(cx.listener(move |bar, _, _, cx| bar.preview_action(source, false, cx)))
         .absolute()
         .left(px(x))
         .top(px(y))
@@ -373,11 +414,12 @@ fn window_card(
         .h(px(H))
         .flex()
         .flex_col()
-        .px(px(10.))
+        .px(px(INSET))
         .overflow_hidden()
         .child(
             div()
-                .h(px(32.))
+                .h(px(HEADER))
+                .flex_none()
                 .flex()
                 .items_center()
                 .child(
@@ -391,18 +433,15 @@ fn window_card(
                 .child(
                     div()
                         .id(("preview-close", source as usize))
-                        .w(px(30.))
-                        .h(px(24.))
+                        .w(px(CLOSE_W))
+                        .h(px(CLOSE_H))
+                        .flex_none()
                         .rounded(px(5.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .hover(|s| s.bg(rgb(0x444444)))
-                        .child(close_mark())
-                        .on_click(cx.listener(move |bar, _, _, cx| {
-                            cx.stop_propagation();
-                            bar.preview_action(source, true, cx);
-                        })),
+                        .child(close_mark()),
                 ),
         )
         .when(!available, |card| {
@@ -417,6 +456,26 @@ fn window_card(
             )
         })
         .into_any_element()
+}
+
+#[test]
+fn preview_body_and_close_target_the_displayed_window() {
+    for count in [1, 2, 3, 5, 12, 19] {
+        for page in 0..Grid::new(800., count, 0).pages {
+            let grid = Grid::new(800., count, page);
+            for i in 0..grid.range.len() {
+                let (x, y) = grid.offset(i);
+                assert_eq!(grid.hit(x + W / 2., y + H / 2.), Some((i, false)));
+                assert_eq!(grid.hit(x + 21., y + 16.), Some((i, false)));
+                assert_eq!(grid.hit(x + W - 25., y + 16.), Some((i, true)));
+                assert_eq!(grid.hit(x + W - 25., y + 36.), Some((i, false)));
+                assert_eq!(grid.hit(x + W + 1., y + 16.), None);
+            }
+            if grid.pages > 1 {
+                assert_eq!(grid.hit(10., 10.), None);
+            }
+        }
+    }
 }
 
 #[test]
