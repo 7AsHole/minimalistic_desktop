@@ -153,7 +153,7 @@ impl Bar {
                     132.
                 } else {
                     0.
-                }
+                } + if self.update.is_some() { 48. } else { 0. }
             }
         }
     }
@@ -170,6 +170,7 @@ impl Bar {
                 .send(Command::Expanded(self.panel == Panel::Mixer));
         }
         if self.panel == Panel::Control {
+            self.update_prompt = false;
             let rx = devices::watch();
             self.details.worker = Some(cx.spawn(async move |this, cx| {
                 while let Ok(update) = rx.recv().await {
@@ -798,7 +799,52 @@ impl Bar {
                 cx,
             )
         };
-        body.child(light).child(
+        let mut body = body.child(light);
+        if let Some(status) = &self.update {
+            let (label, action): (SharedString, Option<(&'static str, updater::Release)>) =
+                match status {
+                    updater::Status::Available(r) => (
+                        format!("Update available · v{}", r.version).into(),
+                        Some(("Update", r.clone())),
+                    ),
+                    updater::Status::Downloading(r) => {
+                        (format!("Downloading v{}…", r.version).into(), None)
+                    }
+                    updater::Status::Installing(v) => {
+                        (format!("Restarting to v{v}…").into(), None)
+                    }
+                    updater::Status::Error(r, msg) => {
+                        (msg.clone().into(), Some(("Retry", r.clone())))
+                    }
+                };
+            let mut row = card(40.)
+                .px(px(12.))
+                .justify_between()
+                .gap(px(8.))
+                .child(muted(label).text_color(rgb(WHITE)).min_w_0());
+            if let Some((btn, release)) = action {
+                row = row.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .flex_none()
+                        .rounded(px(6.))
+                        .bg(rgb(0x4a9eff))
+                        .hover(|s| s.bg(rgb(0x63adff)))
+                        .text_color(rgb(0x0a0a0a))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .child(btn)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |b, _, _, cx| b.apply_update(release.clone(), cx)),
+                        ),
+                );
+            }
+            body = body.child(row);
+        }
+        body.child(
             div()
                 .h(px(32.))
                 .flex()

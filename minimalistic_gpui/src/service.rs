@@ -161,6 +161,7 @@ pub enum Event {
     MicStatus(Option<bool>),
 
     Tasks(Vec<crate::tasks::Item>, crate::tasks::Icons),
+    Update(crate::updater::Status),
     Warning(String),
     Exit,
 }
@@ -174,6 +175,7 @@ pub enum Command {
     Mic,
     Playback(&'static str),
     Expanded(bool),
+    InstallUpdate(crate::updater::Release),
 }
 
 fn keys(events: async_channel::Sender<Event>, commands: mpsc::Sender<Command>) {
@@ -273,6 +275,7 @@ pub fn start(
     } else {
         if !std::env::args().any(|a| a == "--desktop-preview") {
             keys(events.clone(), tx.clone());
+            crate::updater::start(events.clone());
         }
     }
     let icons = !std::env::args().any(|a| a == "--labels");
@@ -383,6 +386,9 @@ pub fn start(
                         let _ = player.try_send((Instant::now(), PlayerCommand::Playback(c)));
                     }
                     Command::Expanded(value) => expanded = value,
+                    Command::InstallUpdate(release) => {
+                        crate::updater::install(release, events.clone());
+                    }
                 }
             }
         }

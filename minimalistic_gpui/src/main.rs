@@ -24,6 +24,7 @@ mod start;
 mod taskbar;
 mod tasks;
 mod tray_window;
+mod updater;
 #[allow(dead_code)]
 mod winsys;
 
@@ -45,6 +46,10 @@ const WHITE: u32 = 0xf3f3f3;
 const TOAST_W: f32 = 160.;
 const TOAST_H: f32 = 42.;
 const TOAST_SPACE: f32 = TOAST_H + 8.;
+
+const UPDATE_W: f32 = 296.;
+const UPDATE_H: f32 = 82.;
+const UPDATE_SPACE: f32 = UPDATE_H + 8.;
 
 struct MicToast {
     status: Option<bool>,
@@ -152,6 +157,8 @@ struct Bar {
     spotify_drag: Option<u32>,
     hover: Option<preview::Hover>,
     toast: Option<MicToast>,
+    update: Option<updater::Status>,
+    update_prompt: bool,
     items: Vec<tasks::Item>,
     icons: tasks::Icons,
 
@@ -507,12 +514,156 @@ impl Bar {
         });
     }
 
+    fn update_popup_visible(&self) -> bool {
+        self.update_prompt && self.panel != Panel::Control && self.update.is_some()
+    }
+
+    fn apply_update(&mut self, release: updater::Release, cx: &mut Context<Self>) {
+        self.update_prompt = false;
+        let _ = self.send.send(Command::InstallUpdate(release));
+        self.place();
+        cx.notify();
+    }
+
+    fn handle_update(&mut self, status: updater::Status, cx: &mut Context<Self>) {
+        match &status {
+            updater::Status::Installing(_) => {
+                taskbar::stop_guard();
+                cx.quit();
+                return;
+            }
+            updater::Status::Available(_) => {
+                self.update_prompt = self.panel != Panel::Control;
+            }
+            updater::Status::Error(_, _) => {
+                if self.panel != Panel::Control {
+                    self.update_prompt = true;
+                }
+            }
+            updater::Status::Downloading(_) => {}
+        }
+        self.update = Some(status);
+        self.place();
+        cx.notify();
+    }
+
+    fn update_popup_view(&self, x: f32, y: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let status = self.update.as_ref()?;
+        let (title, subtitle, action): (SharedString, SharedString, Option<(&'static str, updater::Release)>) =
+            match status {
+                updater::Status::Available(r) => (
+                    "Update available".into(),
+                    format!("v{}", r.version).into(),
+                    Some(("Update now", r.clone())),
+                ),
+                updater::Status::Downloading(r) => (
+                    "Downloading update".into(),
+                    format!("v{}…", r.version).into(),
+                    None,
+                ),
+                updater::Status::Installing(v) => (
+                    "Restarting to update".into(),
+                    format!("v{v}…").into(),
+                    None,
+                ),
+                updater::Status::Error(r, msg) => (
+                    "Update failed".into(),
+                    msg.clone().into(),
+                    Some(("Retry", r.clone())),
+                ),
+            };
+        let mut buttons = div().flex().items_center().gap(px(6.));
+        if let Some((label, release)) = action {
+            buttons = buttons.child(
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x4a9eff))
+                    .hover(|s| s.bg(rgb(0x63adff)))
+                    .text_color(rgb(0x0a0a0a))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |b, _, _, cx| b.apply_update(release.clone(), cx)),
+                    ),
+            );
+        }
+        buttons = buttons.child(
+            div()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(rgb(0x282828))
+                .hover(|s| s.bg(rgb(0x393939)))
+                .text_color(rgb(WHITE))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .child("Later")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|b, _, _, cx| {
+                        b.update_prompt = false;
+                        b.place();
+                        cx.notify();
+                    }),
+                ),
+        );
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(UPDATE_W))
+                .h(px(UPDATE_H))
+                .px(px(12.))
+                .py(px(10.))
+                .bg(rgb(0x151515))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .flex_none()
+                                .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(0x4a9eff)))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(rgb(DIM))
+                                .text_ellipsis()
+                                .child(subtitle),
+                        ),
+                )
+                .child(div().flex().justify_end().child(buttons)),
+        )
+    }
+
     fn place(&mut self) {
         // The last animation frame hides the native surface once all islands have left.
         let hidden = !self.visible
             && !self.slide.active()
             && self.panel == Panel::Closed
-            && self.toast.is_none();
+            && self.toast.is_none()
+            && !self.update_popup_visible();
         self.host.place(SURFACE_HEIGHT, hidden);
     }
 
@@ -687,6 +838,23 @@ impl Render for Bar {
         if self.toast.is_some() {
             shapes.push([toast_x, toast_y, toast_x + TOAST_W, toast_y + TOAST_H, 24.]);
         }
+        let update_x = width - UPDATE_W - 12.;
+        let update_y = if self.toast.is_some() {
+            toast_y - UPDATE_SPACE
+        } else if is_start {
+            top - UPDATE_SPACE
+        } else {
+            mixer_y - UPDATE_SPACE
+        };
+        if self.update_popup_visible() {
+            shapes.push([
+                update_x,
+                update_y,
+                update_x + UPDATE_W,
+                update_y + UPDATE_H,
+                24.,
+            ]);
+        }
         if self.panel != Panel::Closed {
             shapes.push([
                 panel_x,
@@ -771,6 +939,11 @@ impl Render for Bar {
                     .child(div().w(px(4.)).h(px(28.)).rounded_full().bg(rgb(color)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label)),
             );
+        }
+        if self.update_popup_visible() {
+            if let Some(popup) = self.update_popup_view(update_x, update_y, cx) {
+                root = root.child(popup);
+            }
         }
         root.child(
             div()
@@ -943,6 +1116,7 @@ fn main() {
                                     }
 
                                     Event::MicStatus(status) => bar.show_mic(status, cx),
+                                    Event::Update(status) => return bar.handle_update(status, cx),
                                     Event::Pointer(cursor) => return bar.hover_task(cursor, cx),
                                     Event::Reveal(visible) => bar.visible = visible,
                                     Event::Preview(panel) => return bar.switch(panel, cx),
@@ -1003,6 +1177,8 @@ fn main() {
                     spotify_drag: None,
                     hover: None,
                     toast: None,
+                    update: None,
+                    update_prompt: false,
                     host: host::Host::new(window),
                     items: vec![],
                     icons: tasks::Icons::new(),
